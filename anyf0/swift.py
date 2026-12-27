@@ -1,15 +1,64 @@
-# https://github.com/ArkanDash/Advanced-RVC-Inference/blob/master/advanced_rvc_inference/library/predictors/SWIFT/SWIFT.py
+# Inference logic adapted from swift-f0 (https://github.com/lars76/swift-f0),
+# MIT License, Copyright (c) 2025-2026 Lars Nieradzik.
 
+import pathlib
+
+import librosa
 import numpy as np
+import onnxruntime as ort
 from jaxtyping import Float
-from swift_f0 import SwiftF0
+
+SAMPLE_RATE = 16000
+HOP = 256
+FRAME_PERIOD = HOP / SAMPLE_RATE
+FMIN = 46.875
+FMAX = 2093.75
+LOOKAHEAD_FRAMES = 10
+LEFT_FRAMES = 11
+WINDOW_FRAMES = 1875
+SILENCE_PEAK = 1e-3
+
+
+def _default_model_path() -> pathlib.Path:
+    cwd_path = pathlib.Path("swift_f0.onnx")
+    if cwd_path.is_file():
+        return cwd_path
+    return pathlib.Path(__file__).resolve().parent.parent / "swift_f0.onnx"
 
 
 class SWIFT:
-    def __init__(self, sample_rate=16000, hop_size=160, ort_providers=['CPUExecutionProvider']):
+    def __init__(
+        self,
+        model_path: str | pathlib.Path | None = None,
+        sample_rate: int = 16000,
+        hop_size: int = 160,
+        ort_providers: list[str] | None = None,
+    ):
         self.sample_rate = sample_rate
         self.hop_size = hop_size
-        self.ort_providers = ort_providers
+        self.ort_providers = ort_providers or ["CPUExecutionProvider"]
+        path = pathlib.Path(model_path) if model_path is not None else _default_model_path()
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"SwiftF0 model not found at {path}. Run `uv run scripts/download_swift.py` first."
+            )
+        self.session = ort.InferenceSession(str(path), providers=self.ort_providers)
+
+    def _run(self, audio: np.ndarray, fmin: float, fmax: float) -> tuple[np.ndarray, np.ndarray]:
+        pitch, confidence = self.session.run(
+            ["pitch", "confidence"],
+            {
+                "audio": audio[None, :].astype(np.float32, copy=False),
+                "fmin": np.asarray(fmin, dtype=np.float32),
+                "fmax": np.asarray(fmax, dtype=np.float32),
+            },
+        )
+        pitch = np.asarray(pitch[0], dtype=np.float64)
+        confidence = np.asarray(confidence[0], dtype=np.float64)
+        n = len(confidence)
+        hops = audio[: n * HOP].reshape(n, HOP) if len(audio) >= HOP else audio[None, :]
+        confidence[np.abs(hops).max(axis=1) < SILENCE_PEAK] = 0.0
+        return pitch, confidence
 
     def get_f0(
         self,
@@ -22,21 +71,28 @@ class SWIFT:
         if p_len is None:
             p_len = x.shape[0] // self.hop_size
 
-        f0_min = max(f0_min, 46.875)
-        f0_max = min(f0_max, 2093.75)
+        signal = np.asarray(x, dtype=np.float32)
+        if self.sample_rate != SAMPLE_RATE:
+            signal = librosa.resample(signal, orig_sr=self.sample_rate, target_sr=SAMPLE_RATE)
 
-        detector = SwiftF0(
-            fmin=f0_min, fmax=f0_max, confidence_threshold=confidence_threshold
-        )
-        detector.pitch_session.set_providers(self.ort_providers)
-        result = detector.detect_from_array(x, self.sample_rate)
-        if len(result.timestamps) == 0:
-            return np.zeros(p_len)
-        target_time = (
-            np.arange(p_len) * self.hop_size + self.hop_size / 2
-        ) / self.sample_rate
-        pitch = np.nan_to_num(result.pitch_hz, nan=0.0)
-        pitch[~result.voicing] = 0.0
-        f0 = np.interp(target_time, result.timestamps, pitch, left=0.0, right=0.0)
+        fmin = max(f0_min, FMIN)
+        fmax = min(f0_max, FMAX)
+        if not fmin < fmax:
+            raise ValueError(f"Require fmin < fmax within [{FMIN}, {FMAX}] Hz, got {f0_min}..{f0_max}")
 
-        return f0
+        n = max(1, len(signal) // HOP)
+        pitches, confidences = [], []
+        for start in range(0, n, WINDOW_FRAMES):
+            end = min(start + WINDOW_FRAMES, n)
+            left = max(0, start - LEFT_FRAMES)
+            window = signal[left * HOP : (end + LOOKAHEAD_FRAMES) * HOP] if end < n else signal[left * HOP :]
+            pitch, confidence = self._run(window, fmin, fmax)
+            pitches.append(pitch[start - left : end - left])
+            confidences.append(confidence[start - left : end - left])
+
+        pitch = np.nan_to_num(np.concatenate(pitches), nan=0.0)
+        confidence = np.concatenate(confidences)
+        pitch[confidence < confidence_threshold] = 0.0
+        timestamps = np.arange(len(pitch)) * FRAME_PERIOD
+        target_time = (np.arange(p_len) * self.hop_size + self.hop_size / 2) / self.sample_rate
+        return np.interp(target_time, timestamps, pitch, left=0.0, right=0.0)

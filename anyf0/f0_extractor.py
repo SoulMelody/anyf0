@@ -1,5 +1,7 @@
 import dataclasses
+import functools
 import pathlib
+import sys
 
 import libf0
 import librosa
@@ -14,6 +16,51 @@ from anyf0.astraf0 import AstraF0ONNX
 from anyf0.fcpe import FCPE
 from anyf0.rmvpe import RMVPE
 from anyf0.swift import SWIFT
+
+
+def _register_winml_providers() -> list[str]:
+    if sys.platform != "win32":
+        return []
+    try:
+        from windowsml import EpCatalog, EpReadyState
+    except ImportError:
+        return []
+
+    providers = []
+    try:
+        with EpCatalog() as catalog:
+            for ep in catalog.find_all_providers():
+                if ep.ready_state == EpReadyState.NotPresent:
+                    continue
+                try:
+                    ep.ensure_ready()
+                    ort.register_execution_provider_library(ep.name, ep.library_path)
+                except Exception:
+                    pass
+                providers.append(ep.name)
+    except Exception:
+        return []
+    return providers
+
+
+@functools.lru_cache(maxsize=1)
+def _get_ort_providers() -> list[str]:
+    winml_providers = _register_winml_providers()
+    available_providers = set(ort.get_available_providers())
+    if hasattr(ort, "get_ep_devices"):
+        available_providers.update(d.ep_name for d in ort.get_ep_devices())
+
+    ort_providers = []
+    for provider in [
+        *winml_providers,
+        "CUDAExecutionProvider",
+        "WebGpuExecutionProvider",
+        "DmlExecutionProvider",
+    ]:
+        if provider in available_providers and provider not in ort_providers:
+            ort_providers.append(provider)
+    ort_providers.append("CPUExecutionProvider")
+    return ort_providers
 
 
 def hz_to_cents(
@@ -107,11 +154,7 @@ class F0Extractor:
                 max_indexes = np.argmax(magnitudes, axis=0)
                 f0 = pitches[max_indexes, range(magnitudes.shape[1])]
             case "crepe_full" | "crepe_tiny":
-                available_providers = ort.get_available_providers()
-                ort_providers = ["CPUExecutionProvider"]
-                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
-                    if gpu_provider in available_providers:
-                        ort_providers.insert(0, gpu_provider)
+                ort_providers = _get_ort_providers()
                 ort_session = ort.InferenceSession(
                     {
                         "crepe_full": mod_crepe.WEIGHT_CREPE_PATH,
@@ -134,11 +177,7 @@ class F0Extractor:
                 f0[pd < 0.1] = 0
                 f0 = f0[0]
             case "fcpe":
-                available_providers = ort.get_available_providers()
-                ort_providers = ["CPUExecutionProvider"]
-                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
-                    if gpu_provider in available_providers:
-                        ort_providers.insert(0, gpu_provider)
+                ort_providers = _get_ort_providers()
                 model_fcpe = FCPE(
                     "fcpe.onnx",
                     ort_providers=ort_providers,
@@ -146,11 +185,7 @@ class F0Extractor:
                 )
                 f0, _ = model_fcpe(self.wav16k)
             case "rmvpe":
-                available_providers = ort.get_available_providers()
-                ort_providers = ["CPUExecutionProvider"]
-                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
-                    if gpu_provider in available_providers:
-                        ort_providers.insert(0, gpu_provider)
+                ort_providers = _get_ort_providers()
                 model_fcpe = RMVPE(
                     "rmvpe.onnx",
                     ort_providers=ort_providers,
@@ -158,11 +193,7 @@ class F0Extractor:
                 )
                 f0, _ = model_fcpe(self.wav16k)
             case "swift":
-                available_providers = ort.get_available_providers()
-                ort_providers = ["CPUExecutionProvider"]
-                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
-                    if gpu_provider in available_providers:
-                        ort_providers.insert(0, gpu_provider)
+                ort_providers = _get_ort_providers()
                 model_swift = SWIFT(
                     sample_rate=16000,
                     hop_size=80,
@@ -174,11 +205,7 @@ class F0Extractor:
                     f0_max=self.f0_max,
                 )
             case "astraf0":
-                available_providers = ort.get_available_providers()
-                ort_providers = ["CPUExecutionProvider"]
-                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
-                    if gpu_provider in available_providers:
-                        ort_providers.insert(0, gpu_provider)
+                ort_providers = _get_ort_providers()
                 model_astraf0 = AstraF0ONNX("astraf0_logits.onnx", ort_providers)
                 f0 = hz_to_cents(
                     model_astraf0(self.wav16k, hop_size=round(self.hop_size * 16000)),
