@@ -10,6 +10,7 @@ import pyworld as pw
 from jaxtyping import Float
 
 from anyf0 import mod_crepe
+from anyf0.astraf0 import AstraF0ONNX
 from anyf0.fcpe import FCPE
 from anyf0.rmvpe import RMVPE
 from anyf0.swift import SWIFT
@@ -171,6 +172,17 @@ class F0Extractor:
                     self.wav16k,
                     f0_min=self.f0_min,
                     f0_max=self.f0_max,
+                )
+            case "astraf0":
+                available_providers = ort.get_available_providers()
+                ort_providers = ["CPUExecutionProvider"]
+                for gpu_provider in ["WebGpuExecutionProvider", "CUDAExecutionProvider"]:
+                    if gpu_provider in available_providers:
+                        ort_providers.insert(0, gpu_provider)
+                model_astraf0 = AstraF0ONNX("astraf0_logits.onnx", ort_providers)
+                f0 = hz_to_cents(
+                    model_astraf0(self.wav16k, hop_size=round(self.hop_size * 16000)),
+                    librosa.midi_to_hz(0),
                 )
             case "praat_ac" | "praat_cc":
                 l_pad = int(np.ceil(1.5 / self.f0_min * self.sample_rate))

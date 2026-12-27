@@ -35,8 +35,10 @@ def cli():
     'fcpe',
     'rmvpe',
     'swift',
+    'astraf0',
     'praat_ac',
-    'praat_cc'
+    'praat_cc',
+    'vs_f0',
 ]), default='praat_ac')
 def getf0(vshp_path: pathlib.Path, method: str) -> None:
     vshp_data = VocalShifterProjectData.parse_file(vshp_path)
